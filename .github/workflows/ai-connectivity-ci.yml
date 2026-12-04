@@ -1,0 +1,79 @@
+name: AI Connectivity Intel Rust CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/ai-connectivity-ci.yml'
+      - 'src-tauri/**'
+      - 'fixtures/**'
+      - 'sdk-host/runtime-manifest.json'
+      - 'tests/anthropic-cli/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-regression:
+    if: github.repository == 'cyko-design/ai-connectivity'
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: never
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+    steps:
+      - name: Check out public source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Prepare pinned Rust dependencies
+        id: prepare
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          sw_vers
+          xcodebuild -version
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version --verbose
+          cargo --version
+          cargo fetch --locked --manifest-path src-tauri/Cargo.toml
+
+      - name: Default Rust regression suite
+        id: default
+        run: cargo test --offline --locked --manifest-path src-tauri/Cargo.toml
+
+      - name: Build disposable synthetic CLI fixture
+        id: fixture
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: cargo build --offline --locked --manifest-path src-tauri/Cargo.toml --example synthetic-claude-cli --features anthropic-cli-fixture
+
+      - name: Optional synthetic Rust regression suite
+        id: optional
+        if: ${{ !cancelled() && steps.fixture.outcome == 'success' }}
+        run: cargo test --offline --locked --manifest-path src-tauri/Cargo.toml --features keychain-integration-harness,native-xpc-fixture,anthropic-cli-fixture
+
+      # No pi-sdk-fixture/dev-gui: the pinned Node runtime and SDK install are absent.
+      # native-xpc-fixture's bridge stays inert without its explicit owner-run flag.
+      # Keychain and CLI fixtures use synthetic backends, never real credentials.
+      - name: Report suite outcomes
+        if: ${{ always() }}
+        env:
+          PREPARE_RESULT: ${{ steps.prepare.outcome }}
+          DEFAULT_RESULT: ${{ steps.default.outcome }}
+          FIXTURE_RESULT: ${{ steps.fixture.outcome }}
+          OPTIONAL_RESULT: ${{ steps.optional.outcome }}
+        run: |
+          {
+            echo '### Intel Rust regression results'
+            echo "- Dependency preparation: $PREPARE_RESULT"
+            echo "- Default suite: $DEFAULT_RESULT"
+            echo "- Synthetic CLI build: $FIXTURE_RESULT"
+            echo "- Optional synthetic suite: $OPTIONAL_RESULT"
+            echo '- Runner: standard macos-15-intel; deployment target remains 13.0.'
+            echo '- Pi SDK runtime execution, GUI, native XPC activation and real Keychain operations are not tested.'
+            echo '- No secrets, provider authentication, model discovery or inference are configured.'
+          } >> "$GITHUB_STEP_SUMMARY"
