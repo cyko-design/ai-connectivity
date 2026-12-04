@@ -20,9 +20,9 @@ AI Connectivity is an experimental, standalone macOS project investigating reusa
 | OpenAI | API key | POC method retained |
 | ChatGPT | Subscription sign-in (SIWC) | Native foundation in development; live connectivity unverified |
 | Anthropic | API key | POC method retained |
-| Claude | Pine-style Pi SDK subscription OAuth | Approved POC method retained; live authentication and inference unverified |
+| Claude | Pi SDK subscription OAuth | Approved POC method retained; live authentication and inference unverified |
 
-**Claude integration method:** The POC retains the planned Pine-style Pi SDK approach. It is **not** a Claude CLI integration. Its inclusion does not imply Anthropic authorisation for third-party subscription usage.
+**Claude integration method:** The POC retains the planned Pi SDK approach. It is **not** a Claude CLI integration. Its inclusion does not imply Anthropic authorisation for third-party subscription usage.
 
 Signing in to a provider is not proof of permission to use a paid subscription for third-party inference. Provider terms and eligibility must be established independently.
 
