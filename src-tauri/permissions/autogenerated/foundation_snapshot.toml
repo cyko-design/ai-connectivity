@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-foundation-snapshot"
+description = "Enables the foundation_snapshot command without any pre-configured scope."
+commands.allow = ["foundation_snapshot"]
+
+[[permission]]
+identifier = "deny-foundation-snapshot"
+description = "Denies the foundation_snapshot command without any pre-configured scope."
+commands.deny = ["foundation_snapshot"]

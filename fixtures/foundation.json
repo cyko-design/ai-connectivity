@@ -1,0 +1,59 @@
+{
+  "schemaVersion": 1,
+  "mode": "synthetic_only",
+  "liveEnabled": false,
+  "providers": [
+    {
+      "provider": "openai",
+      "label": "OpenAI",
+      "methods": [
+        {
+          "method": "subscription",
+          "eligibility": "conditional",
+          "reason": "Documented ChatGPT plan route; distribution eligibility and account consent still required.",
+          "adapter": "chatgpt_siwc"
+        },
+        {
+          "method": "api_key",
+          "eligibility": "documented",
+          "reason": "Separate API billing. Explicit selection and future authorisation required.",
+          "adapter": "openai_api_key"
+        }
+      ],
+      "models": [
+        {
+          "id": "fixture-openai-text",
+          "label": "Synthetic text model",
+          "provenance": "synthetic_fixture",
+          "structuredOutput": "unverified"
+        }
+      ]
+    },
+    {
+      "provider": "anthropic",
+      "label": "Anthropic",
+      "methods": [
+        {
+          "method": "subscription",
+          "eligibility": "blocked_permission",
+          "reason": "Pi SDK subscription route is required; synthetic boundary only. Provider permission and real SDK authentication remain blocked. No CLI or API-key fallback.",
+          "adapter": "claude_pi_sdk"
+        },
+        {
+          "method": "api_key",
+          "eligibility": "documented",
+          "reason": "Claude Messages API with separate API billing; disabled in Batch 1.",
+          "adapter": "anthropic_api_key"
+        }
+      ],
+      "models": [
+        {
+          "id": "fixture-anthropic-text",
+          "label": "Synthetic text model",
+          "provenance": "synthetic_fixture",
+          "structuredOutput": "unverified"
+        }
+      ]
+    }
+  ]
+}

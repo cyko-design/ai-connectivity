@@ -1,0 +1,39 @@
+[package]
+name = "quantcrew-ai-connectivity-poc"
+version = "0.1.0"
+description = "Synthetic-only AI connectivity research foundation"
+edition = "2021"
+rust-version = "1.100"
+
+[features]
+default = []
+keychain-integration-harness = []
+native-xpc-fixture = []
+anthropic-cli-fixture = []
+pi-sdk-fixture = []
+# Source-checkout synthetic desktop smoke tests only; ignored by release builds.
+pi-sdk-dev-gui = []
+
+[[example]]
+name = "synthetic-claude-cli"
+path = "../tests/anthropic-cli/fixture.rs"
+required-features = ["anthropic-cli-fixture"]
+
+[build-dependencies]
+tauri-build = { version = "=2.5.2", features = [] }
+
+[dependencies]
+tauri = { version = "=2.9.3", features = [] }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+ring = "=0.17.14"
+base64 = "=0.22.1"
+zeroize = { version = "=1.8.2", features = ["serde"] }
+subtle = "=2.6.1"
+url = "=2.5.9"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "=0.2.191"
+core-foundation = "=0.10.1"
+security-framework-sys = "=2.17.0"
+security-framework = { version = "=3.7.0", default-features = false, features = ["OSX_10_15"] }

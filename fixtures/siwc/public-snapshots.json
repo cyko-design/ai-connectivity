@@ -1,0 +1,162 @@
+[
+  {
+    "name": "disconnected",
+    "snapshot": {
+      "schemaVersion": 1,
+      "provenance": "synthetic_fixture",
+      "connectionState": "disconnected",
+      "attemptId": null,
+      "identity": null,
+      "planPermission": "unknown",
+      "failure": null,
+      "realAuthenticationEnabled": false,
+      "inferenceEnabled": false
+    }
+  },
+  {
+    "name": "pending",
+    "snapshot": {
+      "schemaVersion": 1,
+      "provenance": "synthetic_fixture",
+      "connectionState": "awaiting_callback",
+      "attemptId": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "identity": null,
+      "planPermission": "unknown",
+      "failure": null,
+      "realAuthenticationEnabled": false,
+      "inferenceEnabled": false
+    }
+  },
+  {
+    "name": "exchanging",
+    "snapshot": {
+      "schemaVersion": 1,
+      "provenance": "synthetic_fixture",
+      "connectionState": "exchanging",
+      "attemptId": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "identity": null,
+      "planPermission": "unknown",
+      "failure": null,
+      "realAuthenticationEnabled": false,
+      "inferenceEnabled": false
+    }
+  },
+  {
+    "name": "success",
+    "snapshot": {
+      "schemaVersion": 1,
+      "provenance": "synthetic_fixture",
+      "connectionState": "plan_authorized",
+      "attemptId": null,
+      "identity": {
+        "displayName": "Synthetic account",
+        "verification": "synthetic_signature_verified"
+      },
+      "planPermission": "granted",
+      "failure": null,
+      "realAuthenticationEnabled": false,
+      "inferenceEnabled": false
+    }
+  },
+  {
+    "name": "missing_plan_permission",
+    "snapshot": {
+      "schemaVersion": 1,
+      "provenance": "synthetic_fixture",
+      "connectionState": "identity_only",
+      "attemptId": null,
+      "identity": {
+        "displayName": "Synthetic account",
+        "verification": "synthetic_signature_verified"
+      },
+      "planPermission": "not_granted",
+      "failure": null,
+      "realAuthenticationEnabled": false,
+      "inferenceEnabled": false
+    }
+  },
+  {
+    "name": "declined_consent",
+    "snapshot": {
+      "schemaVersion": 1,
+      "provenance": "synthetic_fixture",
+      "connectionState": "declined",
+      "attemptId": null,
+      "identity": null,
+      "planPermission": "unknown",
+      "failure": null,
+      "realAuthenticationEnabled": false,
+      "inferenceEnabled": false
+    }
+  },
+  {
+    "name": "invalid_state",
+    "snapshot": {
+      "schemaVersion": 1,
+      "provenance": "synthetic_fixture",
+      "connectionState": "failed",
+      "attemptId": null,
+      "identity": null,
+      "planPermission": "unknown",
+      "failure": "invalid_state",
+      "realAuthenticationEnabled": false,
+      "inferenceEnabled": false
+    }
+  },
+  {
+    "name": "invalid_nonce",
+    "snapshot": {
+      "schemaVersion": 1,
+      "provenance": "synthetic_fixture",
+      "connectionState": "failed",
+      "attemptId": null,
+      "identity": null,
+      "planPermission": "unknown",
+      "failure": "invalid_nonce",
+      "realAuthenticationEnabled": false,
+      "inferenceEnabled": false
+    }
+  },
+  {
+    "name": "expired_registration",
+    "snapshot": {
+      "schemaVersion": 1,
+      "provenance": "synthetic_fixture",
+      "connectionState": "failed",
+      "attemptId": null,
+      "identity": null,
+      "planPermission": "unknown",
+      "failure": "registration_expired",
+      "realAuthenticationEnabled": false,
+      "inferenceEnabled": false
+    }
+  },
+  {
+    "name": "expired_code",
+    "snapshot": {
+      "schemaVersion": 1,
+      "provenance": "synthetic_fixture",
+      "connectionState": "failed",
+      "attemptId": null,
+      "identity": null,
+      "planPermission": "unknown",
+      "failure": "code_expired",
+      "realAuthenticationEnabled": false,
+      "inferenceEnabled": false
+    }
+  },
+  {
+    "name": "cancelled",
+    "snapshot": {
+      "schemaVersion": 1,
+      "provenance": "synthetic_fixture",
+      "connectionState": "cancelled",
+      "attemptId": null,
+      "identity": null,
+      "planPermission": "unknown",
+      "failure": null,
+      "realAuthenticationEnabled": false,
+      "inferenceEnabled": false
+    }
+  }
+]

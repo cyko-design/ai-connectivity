@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-siwc-sessions-status"
+description = "Enables the siwc_sessions_status command without any pre-configured scope."
+commands.allow = ["siwc_sessions_status"]
+
+[[permission]]
+identifier = "deny-siwc-sessions-status"
+description = "Denies the siwc_sessions_status command without any pre-configured scope."
+commands.deny = ["siwc_sessions_status"]

@@ -1,0 +1,26 @@
+{
+  "identifier": "main",
+  "description": "Synthetic OAuth/session and restricted default-off Pi SDK fixture commands only; no real credentials, provider inference or arbitrary process execution.",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "allow-foundation-snapshot",
+    "allow-siwc-fixture-status",
+    "allow-siwc-fixture-begin",
+    "allow-siwc-fixture-advance",
+    "allow-siwc-fixture-cancel",
+    "allow-siwc-fixture-reset",
+    "allow-siwc-sessions-status",
+    "allow-siwc-sessions-seed",
+    "allow-siwc-sessions-switch",
+    "allow-siwc-sessions-refresh-begin",
+    "allow-siwc-sessions-refresh-finish",
+    "allow-siwc-sessions-refresh-cancel",
+    "allow-siwc-sessions-sign-out",
+    "allow-siwc-sessions-restore",
+    "allow-pi-sdk-fixture-enabled",
+    "allow-pi-sdk-fixture-run",
+    "allow-pi-sdk-fixture-cancel"
+  ]
+}

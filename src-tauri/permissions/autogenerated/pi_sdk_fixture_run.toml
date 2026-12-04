@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-pi-sdk-fixture-run"
+description = "Enables the pi_sdk_fixture_run command without any pre-configured scope."
+commands.allow = ["pi_sdk_fixture_run"]
+
+[[permission]]
+identifier = "deny-pi-sdk-fixture-run"
+description = "Denies the pi_sdk_fixture_run command without any pre-configured scope."
+commands.deny = ["pi_sdk_fixture_run"]
