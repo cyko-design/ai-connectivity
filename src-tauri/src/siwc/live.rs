@@ -76,6 +76,12 @@ struct Profile {
     identity: id_token::VerifiedIdentity,
     tokens: Option<Tokens>,
     refreshing: bool,
+    // Missing legacy state is unknown, never proof that credential acceptance completed.
+    #[serde(default = "unconfirmed_legacy")]
+    pending_acceptance: Option<String>,
+}
+fn unconfirmed_legacy() -> Option<String> {
+    Some("legacy-unconfirmed".into())
 }
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -105,6 +111,13 @@ impl Vault {
                 || p.identity.subject.is_empty()
                 || p.identity.subject.len() > 255
                 || *key != profile_id(&p.identity)
+                || p.pending_acceptance.as_ref().is_some_and(|id| {
+                    id.is_empty()
+                        || id.len() > 128
+                        || !id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                })
             {
                 return Err(Error::Storage);
             }
@@ -155,7 +168,7 @@ fn account(id: &str, p: &Profile, now: u64) -> Account {
     let active = p
         .tokens
         .as_ref()
-        .filter(|t| !p.refreshing && t.expires > now);
+        .filter(|t| !p.refreshing && p.pending_acceptance.is_none() && t.expires > now);
     Account {
         id: id.into(),
         identity_verified: active.is_some(),
@@ -315,12 +328,20 @@ pub struct SignOut {
     pub local_session_removed: bool,
     pub remote_revocation: RemoteRevocation,
 }
+// Issued only after the final successful acceptance check. Not serializable, not
+// reconstructible from a persisted marker, and never exposed through IPC.
+struct CompletedAcceptance {
+    host: String,
+    generation: u64,
+    profile: Profile,
+}
 pub(super) struct Client<S: Storage, H: Http, B: Browser, C: Clock = SystemClock> {
     store: S,
     http: H,
     browser: B,
     clock: C,
     quarantined: bool,
+    completed: BTreeMap<String, CompletedAcceptance>,
 }
 impl<S: Storage, H: Http, B: Browser> Client<S, H, B> {
     pub fn new(store: S, http: H, browser: B) -> Self {
@@ -330,6 +351,7 @@ impl<S: Storage, H: Http, B: Browser> Client<S, H, B> {
             browser,
             clock: SystemClock,
             quarantined: false,
+            completed: BTreeMap::new(),
         }
     }
 }
@@ -342,6 +364,7 @@ impl<S: Storage, H: Http, B: Browser, C: Clock> Client<S, H, B, C> {
             browser,
             clock,
             quarantined: false,
+            completed: BTreeMap::new(),
         }
     }
     fn load(&mut self) -> Result<Vault> {
@@ -369,6 +392,53 @@ impl<S: Storage, H: Http, B: Browser, C: Clock> Client<S, H, B, C> {
         }
         Ok(())
     }
+    fn checkpoint_completed(&mut self) -> Result<()> {
+        if self.completed.is_empty() {
+            return Ok(());
+        }
+        // This is a later native operation, after successful acceptance returned.
+        // No write inside the cancellable operation can make its candidate restorable.
+        let proofs = std::mem::take(&mut self.completed);
+        let result = (|| {
+            let mut current = self.load()?;
+            let now = self.clock.now()?;
+            let mut changed = false;
+            for (id, proof) in proofs {
+                if current.host != proof.host
+                    || current.generation < proof.generation
+                    || current.profiles.get(&id) != Some(&proof.profile)
+                {
+                    return Err(Error::Conflict);
+                }
+                if proof
+                    .profile
+                    .tokens
+                    .as_ref()
+                    .is_some_and(|t| t.expires > now)
+                    && !proof.profile.refreshing
+                {
+                    current
+                        .profiles
+                        .get_mut(&id)
+                        .ok_or(Error::Conflict)?
+                        .pending_acceptance = None;
+                    changed = true;
+                }
+            }
+            if changed {
+                current.bump()?;
+                self.save(&current)?;
+                if self.load()? != current {
+                    return Err(Error::Conflict);
+                }
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.quarantined = true;
+        }
+        result
+    }
     fn check_commit(&mut self, expected: &Vault, stop: &AtomicBool) -> Result<()> {
         if self.load()? != *expected {
             return Err(Error::Conflict);
@@ -392,6 +462,7 @@ impl<S: Storage, H: Http, B: Browser, C: Clock> Client<S, H, B, C> {
             let profile = current.profiles.get_mut(id).ok_or(Error::Conflict)?;
             profile.tokens = None;
             profile.refreshing = false;
+            // Keep the persistent unconfirmed marker even when cleanup succeeds.
             current.bump()?;
             self.save(&current)?;
             if self.load()? != current {
@@ -421,7 +492,13 @@ impl<S: Storage, H: Http, B: Browser, C: Clock> Client<S, H, B, C> {
         let checked = (|| {
             self.check_commit(expected, stop)?;
             let now = current_time(&self.clock, not_before)?;
-            let result = account(id, expected.profiles.get(id).ok_or(Error::Conflict)?, now);
+            let profile = expected.profiles.get(id).ok_or(Error::Conflict)?;
+            if profile.pending_acceptance.is_none() {
+                return Err(Error::Conflict);
+            }
+            let mut accepted = profile.clone();
+            accepted.pending_acceptance = None;
+            let result = account(id, &accepted, now);
             if !result.identity_verified {
                 return Err(Error::Expired);
             }
@@ -429,11 +506,20 @@ impl<S: Storage, H: Http, B: Browser, C: Clock> Client<S, H, B, C> {
             if stop.load(Ordering::Acquire) {
                 return Err(Error::Cancelled);
             }
+            self.completed.insert(
+                id.into(),
+                CompletedAcceptance {
+                    host: expected.host.clone(),
+                    generation: expected.generation,
+                    profile: profile.clone(),
+                },
+            );
             Ok(result)
         })();
         checked.map_err(|error| self.reject_committed(expected, id, error))
     }
     pub fn accounts(&mut self) -> Result<Vec<Account>> {
+        self.checkpoint_completed()?;
         let mut v = self.load()?;
         // An interrupted refresh has uncertain remote state; never reuse its saved refresh token.
         if v.profiles.values().any(|p| p.refreshing) {
@@ -452,12 +538,16 @@ impl<S: Storage, H: Http, B: Browser, C: Clock> Client<S, H, B, C> {
         if !valid_redirect(&redirect) {
             return Err(Error::InvalidCallback);
         }
+        self.checkpoint_completed()?;
         let mut v = self.load()?;
         let chosen = selected
             .map(|s| v.profiles.get(s).ok_or(Error::InvalidAccount))
             .transpose()?;
         let identity = chosen.map(|p| p.identity.clone());
-        let hint = chosen.and_then(|p| p.tokens.as_ref()).map(|t| t.id.clone());
+        let hint = chosen
+            .filter(|p| p.pending_acceptance.is_none() && !p.refreshing)
+            .and_then(|p| p.tokens.as_ref())
+            .map(|t| t.id.clone());
         let pending = Pending {
             id: random_value().map_err(protocol)?,
             scenario: Scenario::Success,
@@ -634,6 +724,7 @@ impl<S: Storage, H: Http, B: Browser, C: Clock> Client<S, H, B, C> {
                     nonce: a.pending.nonce,
                 }),
                 refreshing: false,
+                pending_acceptance: Some(random_value().map_err(protocol)?),
             },
         );
         v.provisional = None;
@@ -650,9 +741,10 @@ impl<S: Storage, H: Http, B: Browser, C: Clock> Client<S, H, B, C> {
         if stop.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
+        self.checkpoint_completed()?;
         let mut v = self.load()?;
         let p = v.profiles.get_mut(id).ok_or(Error::InvalidAccount)?;
-        if p.refreshing {
+        if p.refreshing || p.pending_acceptance.is_some() {
             return Err(Error::Reauthorize);
         }
         let now = self.clock.now()?;
@@ -661,6 +753,7 @@ impl<S: Storage, H: Http, B: Browser, C: Clock> Client<S, H, B, C> {
         let identity = p.identity.clone();
         // Durable intent precedes remote rotation. Restart never guesses whether an old token survived.
         p.refreshing = true;
+        p.pending_acceptance = Some(random_value().map_err(protocol)?);
         v.bump()?;
         self.save(&v)?;
         if let Err(error) = self.check_commit(&v, stop) {
@@ -751,13 +844,30 @@ impl<S: Storage, H: Http, B: Browser, C: Clock> Client<S, H, B, C> {
         }
     }
     pub fn sign_out(&mut self, id: &str) -> Result<SignOut> {
+        // Do not promote the selected candidate just to remove its credentials.
+        self.completed.remove(id);
+        self.checkpoint_completed()?;
         let mut v = self.load()?;
+        let p = v.profiles.get_mut(id).ok_or(Error::InvalidAccount)?;
+        // Persist invalidation before fallible cleanup. If cleanup is interrupted,
+        // the retained credentials stay unconfirmed on every subsequent restart.
+        p.pending_acceptance = Some(random_value().map_err(protocol)?);
+        v.bump()?;
+        self.save(&v)?;
+        if let Err(error) = self.check_commit(&v, &AtomicBool::new(false)) {
+            self.quarantined = true;
+            return Err(error);
+        }
         let p = v.profiles.get_mut(id).ok_or(Error::InvalidAccount)?;
         let tokens = p.tokens.take();
         p.refreshing = false;
         v.bump()?;
         // Persist local invalidation before a network failure can leave a usable session.
         self.save(&v)?;
+        if let Err(error) = self.check_commit(&v, &AtomicBool::new(false)) {
+            self.quarantined = true;
+            return Err(error);
+        }
         let Some(refresh) = tokens.and_then(|t| t.refresh) else {
             return Ok(SignOut {
                 local_session_removed: true,

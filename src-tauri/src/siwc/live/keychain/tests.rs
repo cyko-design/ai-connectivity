@@ -116,6 +116,7 @@ fn profile(client: &str, subject: &str) -> Profile {
             nonce: Zeroizing::new(random_value().unwrap()),
         }),
         refreshing: false,
+        pending_acceptance: None,
     }
 }
 #[test]
@@ -349,4 +350,56 @@ fn actual_competing_process_and_crash_release_os_locks_without_fabricating_prote
     assert!(child(&root, "crash").code() == Some(23));
     let mut restarted = core(&root, Mock::default());
     assert!(restarted.load().is_err());
+}
+
+#[test]
+fn uncertain_keychain_replacement_retains_unconfirmed_state_across_native_store_restart() {
+    let root = Root::new();
+    let api = Mock::default();
+    let mut store = core(&root, api.clone());
+    let mut vault = store.load().unwrap().unwrap();
+    let mut candidate = profile("oaiapp_a", "subject-a");
+    candidate.pending_acceptance = Some("synthetic-uncompleted-operation".into());
+    let id = profile_id(&candidate.identity);
+    vault.profiles.insert(id.clone(), candidate);
+    vault.bump().unwrap();
+    api.state.lock().unwrap().uncertain = true;
+    assert!(store.save(&vault).is_err()); // The injected OS response is uncertain after replacement.
+    drop(store);
+    let mut restarted = core(&root, api.clone());
+    let recovered = restarted.load().unwrap().unwrap();
+    assert!(recovered.profiles[&id].tokens.is_some());
+    assert!(recovered.profiles[&id].pending_acceptance.is_some());
+    assert!(!account(&id, &recovered.profiles[&id], 101).identity_verified);
+    assert_eq!(api.state.lock().unwrap().deletes, 0);
+}
+
+#[test]
+fn legacy_keychain_envelope_without_acceptance_metadata_is_readable_but_not_authority() {
+    let root = Root::new();
+    let api = Mock::default();
+    let mut store = core(&root, api.clone());
+    let mut vault = store.load().unwrap().unwrap();
+    let p = profile("oaiapp_a", "subject-a");
+    let id = profile_id(&p.identity);
+    vault.profiles.insert(id.clone(), p);
+    vault.bump().unwrap();
+    store.save(&vault).unwrap();
+    drop(store);
+    {
+        let mut state = api.state.lock().unwrap();
+        let entry = state.entry.as_mut().unwrap();
+        let mut value: serde_json::Value = serde_json::from_slice(&entry.bytes).unwrap();
+        value["payload"]["profiles"][&id]
+            .as_object_mut()
+            .unwrap()
+            .remove("pending_acceptance");
+        entry.bytes = Zeroizing::new(serde_json::to_vec(&value).unwrap());
+    }
+    let mut restarted = core(&root, api.clone());
+    let recovered = restarted.load().unwrap().unwrap();
+    assert_eq!(recovered.profiles[&id].identity.client_id, "oaiapp_a");
+    assert!(recovered.profiles[&id].tokens.is_some());
+    assert!(!account(&id, &recovered.profiles[&id], 101).identity_verified);
+    assert_eq!(api.state.lock().unwrap().deletes, 0);
 }

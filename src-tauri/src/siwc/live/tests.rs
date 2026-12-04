@@ -2,6 +2,7 @@ use super::*;
 use serde_json::json;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
+mod recovery;
 #[derive(Clone)]
 struct TestClock(Arc<AtomicU64>);
 impl Default for TestClock {
@@ -28,6 +29,7 @@ struct Memory {
     fail: Arc<AtomicBool>,
     after_save: Arc<Mutex<Option<(TestClock, u64)>>>,
     after_write: Arc<Mutex<Option<(u64, WriteHook)>>>,
+    fail_after_generation: Arc<Mutex<Option<u64>>>,
 }
 impl Storage for Memory {
     fn load(&mut self) -> Result<Option<Vault>> {
@@ -51,6 +53,9 @@ impl Storage for Memory {
             if let Some((clock, t)) = self.after_save.lock().unwrap().take() {
                 clock.set(t);
             }
+        }
+        if *self.fail_after_generation.lock().unwrap() == Some(v.generation) {
+            return Err(Error::Storage);
         }
         Ok(())
     }
@@ -168,7 +173,10 @@ fn callback(a: &Attempt) -> Callback {
 fn finish(c: &mut TestClient, a: Attempt) -> Account {
     let cb = callback(&a);
     c.clock.set(101);
-    c.complete(a, cb, &AtomicBool::new(false)).unwrap()
+    let account = c.complete(a, cb, &AtomicBool::new(false)).unwrap();
+    // Established-session setup includes the later native persistence checkpoint.
+    c.checkpoint_completed().unwrap();
+    account
 }
 #[test]
 fn registration_pkce_and_host_survive_restore_without_exposing_secrets() {
