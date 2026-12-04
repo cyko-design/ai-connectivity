@@ -60,7 +60,7 @@ pub(super) trait Storage {
     fn load(&mut self) -> Result<Option<Vault>>;
     fn save(&mut self, vault: &Vault) -> Result<()>;
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Tokens {
     access: Option<Zeroizing<String>>,
@@ -70,14 +70,14 @@ struct Tokens {
     expires: u64,
     nonce: Zeroizing<String>,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Profile {
     identity: id_token::VerifiedIdentity,
     tokens: Option<Tokens>,
     refreshing: bool,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Vault {
     version: u8,
@@ -369,6 +369,70 @@ impl<S: Storage, H: Http, B: Browser, C: Clock> Client<S, H, B, C> {
         }
         Ok(())
     }
+    fn check_commit(&mut self, expected: &Vault, stop: &AtomicBool) -> Result<()> {
+        if self.load()? != *expected {
+            return Err(Error::Conflict);
+        }
+        if stop.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        Ok(())
+    }
+    fn discard_owned(&mut self, expected: &Vault, id: &str) -> Result<()> {
+        let result = (|| {
+            let mut current = self.load()?;
+            let owned = expected.profiles.get(id).ok_or(Error::Conflict)?;
+            // Never roll back a newer account/session or replace the entire stale snapshot.
+            if current.host != expected.host
+                || current.generation < expected.generation
+                || current.profiles.get(id) != Some(owned)
+            {
+                return Err(Error::Conflict);
+            }
+            let profile = current.profiles.get_mut(id).ok_or(Error::Conflict)?;
+            profile.tokens = None;
+            profile.refreshing = false;
+            current.bump()?;
+            self.save(&current)?;
+            if self.load()? != current {
+                return Err(Error::Conflict);
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            // Uncertain cleanup is not a successful revocation or a usable local session.
+            self.quarantined = true;
+        }
+        result
+    }
+    fn reject_committed(&mut self, expected: &Vault, id: &str, error: Error) -> Error {
+        match self.discard_owned(expected, id) {
+            Ok(()) => error,
+            Err(cleanup) => cleanup,
+        }
+    }
+    fn finish_commit(
+        &mut self,
+        expected: &Vault,
+        id: &str,
+        stop: &AtomicBool,
+        not_before: u64,
+    ) -> Result<Account> {
+        let checked = (|| {
+            self.check_commit(expected, stop)?;
+            let now = current_time(&self.clock, not_before)?;
+            let result = account(id, expected.profiles.get(id).ok_or(Error::Conflict)?, now);
+            if !result.identity_verified {
+                return Err(Error::Expired);
+            }
+            // Completion linearizes at this last check, after storage and clock operations.
+            if stop.load(Ordering::Acquire) {
+                return Err(Error::Cancelled);
+            }
+            Ok(result)
+        })();
+        checked.map_err(|error| self.reject_committed(expected, id, error))
+    }
     pub fn accounts(&mut self) -> Result<Vec<Account>> {
         let mut v = self.load()?;
         // An interrupted refresh has uncertain remote state; never reuse its saved refresh token.
@@ -431,7 +495,7 @@ impl<S: Storage, H: Http, B: Browser, C: Clock> Client<S, H, B, C> {
         if stop.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
-        let bound = loopback::Bound::bind().map_err(protocol)?;
+        let bound = transport::broker_callback_listener()?;
         let (attempt, url) = self.prepare(selected, bound.redirect().map_err(protocol)?)?;
         self.browser.open(&url)?;
         let callback = bound
@@ -555,6 +619,8 @@ impl<S: Storage, H: Http, B: Browser, C: Clock> Client<S, H, B, C> {
         {
             return Err(Error::InvalidAccount);
         }
+        // Network verification must not overwrite a cancellation/newer persisted generation.
+        self.check_commit(&v, stop)?;
         v.profiles.insert(
             key.clone(),
             Profile {
@@ -573,16 +639,7 @@ impl<S: Storage, H: Http, B: Browser, C: Clock> Client<S, H, B, C> {
         v.provisional = None;
         v.bump()?;
         self.save(&v)?;
-        let returned_now = current_time(&self.clock, verified_now)?;
-        let result = account(
-            &key,
-            v.profiles.get(&key).ok_or(Error::Storage)?,
-            returned_now,
-        );
-        if !result.identity_verified {
-            return Err(Error::Expired);
-        }
-        Ok(result)
+        self.finish_commit(&v, &key, stop, verified_now)
     }
     pub fn cancel_pending(&mut self) -> Result<()> {
         let mut v = self.load()?;
@@ -606,6 +663,9 @@ impl<S: Storage, H: Http, B: Browser, C: Clock> Client<S, H, B, C> {
         p.refreshing = true;
         v.bump()?;
         self.save(&v)?;
+        if let Err(error) = self.check_commit(&v, stop) {
+            return Err(self.reject_committed(&v, id, error));
+        }
         let outcome = (|| {
             metadata(&self.http)?;
             let r = token_reply(self.http.post(
@@ -675,26 +735,19 @@ impl<S: Storage, H: Http, B: Browser, C: Clock> Client<S, H, B, C> {
                 nonce: old.nonce.clone(),
             })
         })();
-        let p = v.profiles.get_mut(id).ok_or(Error::Storage)?;
-        p.refreshing = false;
+        if let Err(error) = self.check_commit(&v, stop) {
+            return Err(self.reject_committed(&v, id, error));
+        }
         match outcome {
             Ok(t) => {
+                let p = v.profiles.get_mut(id).ok_or(Error::Storage)?;
+                p.refreshing = false;
                 p.tokens = Some(t);
                 v.bump()?;
                 self.save(&v)?;
-                let returned_now = current_time(&self.clock, now)?;
-                let result = account(id, &v.profiles[id], returned_now);
-                if !result.identity_verified {
-                    return Err(Error::Expired);
-                }
-                Ok(result)
+                self.finish_commit(&v, id, stop, now)
             }
-            Err(e) => {
-                p.tokens = None;
-                v.bump()?;
-                self.save(&v)?;
-                Err(e)
-            }
+            Err(e) => Err(self.reject_committed(&v, id, e)),
         }
     }
     pub fn sign_out(&mut self, id: &str) -> Result<SignOut> {

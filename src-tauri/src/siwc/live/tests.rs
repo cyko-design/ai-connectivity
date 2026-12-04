@@ -20,11 +20,14 @@ impl Clock for TestClock {
     }
 }
 type TestClient = Client<Memory, MockHttp, NoBrowser, TestClock>;
+type WriteHook = Box<dyn FnOnce(&mut Vault) + Send>;
+type RequestHook = Box<dyn FnOnce() + Send>;
 #[derive(Clone, Default)]
 struct Memory {
     vault: Arc<Mutex<Option<Vault>>>,
     fail: Arc<AtomicBool>,
     after_save: Arc<Mutex<Option<(TestClock, u64)>>>,
+    after_write: Arc<Mutex<Option<(u64, WriteHook)>>>,
 }
 impl Storage for Memory {
     fn load(&mut self) -> Result<Option<Vault>> {
@@ -35,6 +38,15 @@ impl Storage for Memory {
             return Err(Error::Storage);
         }
         *self.vault.lock().unwrap() = Some(v.clone());
+        let mut hook = self.after_write.lock().unwrap();
+        if hook
+            .as_ref()
+            .is_some_and(|(generation, _)| *generation == v.generation)
+        {
+            let (_, action) = hook.take().unwrap();
+            action(self.vault.lock().unwrap().as_mut().unwrap());
+        }
+        drop(hook);
         if v.profiles.values().all(|p| !p.refreshing) {
             if let Some((clock, t)) = self.after_save.lock().unwrap().take() {
                 clock.set(t);
@@ -52,9 +64,16 @@ struct MockHttp {
     bad_metadata: Arc<AtomicBool>,
     bad_jwks: Arc<AtomicBool>,
     revoke_fail: Arc<AtomicBool>,
+    after_request: Arc<Mutex<Option<(String, RequestHook)>>>,
 }
 impl MockHttp {
     fn advance_at(&self, url: &str) {
+        let mut hook = self.after_request.lock().unwrap();
+        if hook.as_ref().is_some_and(|(endpoint, _)| endpoint == url) {
+            let (_, action) = hook.take().unwrap();
+            action();
+        }
+        drop(hook);
         let mut step = self.advance.lock().unwrap();
         if step.as_ref().is_some_and(|(u, _)| u == url) {
             let (_, t) = step.take().unwrap();
@@ -727,6 +746,368 @@ fn access_expiry_is_rechecked_even_while_signed_identity_is_still_valid() {
             } else {
                 assert!(result.unwrap().plan_permission);
             }
+        }
+    }
+}
+
+#[test]
+fn broker_callback_policy_rejects_before_listener_browser_http_or_storage() {
+    let mut c = client();
+    assert!(matches!(
+        c.authenticate(None, &AtomicBool::new(false)),
+        Err(Error::SecurityGate)
+    ));
+    assert!(c.store.vault.lock().unwrap().is_none());
+    assert!(c.http.posts.lock().unwrap().is_empty());
+    assert!(matches!(
+        c.authenticate(None, &AtomicBool::new(true)),
+        Err(Error::Cancelled)
+    ));
+    // NoBrowser panics on any launch. No socket is required to prove the policy denial.
+}
+
+#[test]
+fn callback_redirects_cannot_escape_the_official_ipv4_loopback_path() {
+    for redirect in [
+        "http://0.0.0.0:12345/auth/callback",
+        "http://localhost:12345/auth/callback",
+        "http://[::1]:12345/auth/callback",
+        "https://127.0.0.1:12345/auth/callback",
+        "http://127.0.0.1:12345/callback",
+        "http://127.0.0.1:12345/auth/callback?state=x",
+        "http://user@127.0.0.1:12345/auth/callback",
+    ] {
+        let mut c = client();
+        assert!(matches!(
+            c.prepare(None, redirect.into()),
+            Err(Error::InvalidCallback)
+        ));
+        assert!(c.store.vault.lock().unwrap().is_none());
+    }
+}
+
+fn rotation_response(c: &TestClient) {
+    let mut value: serde_json::Value =
+        serde_json::from_str(&c.http.response.lock().unwrap()).unwrap();
+    value["refresh_token"] = json!("synthetic-rotated-for-commit");
+    *c.http.response.lock().unwrap() = value.to_string();
+}
+
+#[test]
+fn cancellation_after_authentication_and_refresh_writes_removes_only_owned_credentials() {
+    for refresh in [false, true] {
+        let mut c = client();
+        let a = begin(&mut c, None);
+        response(&c, &a, "other-account", true);
+        let other = finish(&mut c, a);
+        let mut a = begin(&mut c, None);
+        a.pending.expected_client = Some("oaiapp_second".into());
+        response(&c, &a, "selected-account", true);
+        let id = profile_id(&id_token::VerifiedIdentity {
+            issuer: ISSUER.into(),
+            subject: "selected-account".into(),
+            client_id: "oaiapp_second".into(),
+        });
+        let mut attempt = Some(a);
+        if refresh {
+            let result = finish(&mut c, attempt.take().unwrap());
+            assert_eq!(result.id, id);
+            rotation_response(&c);
+        }
+        let before = c.store.vault.lock().unwrap().clone().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancelled = stop.clone();
+        let generation = before.generation + if refresh { 2 } else { 1 };
+        *c.store.after_write.lock().unwrap() = Some((
+            generation,
+            Box::new(move |_| {
+                cancelled.store(true, Ordering::Release);
+            }),
+        ));
+        let result = if refresh {
+            refresh_at(&mut c, &id, 200, &stop)
+        } else {
+            let a = attempt.take().unwrap();
+            let cb = callback(&a);
+            c.complete(a, cb, &stop)
+        };
+        assert!(matches!(result, Err(Error::Cancelled)));
+        let after = c.store.vault.lock().unwrap().clone().unwrap();
+        assert!(after.profiles[&id].tokens.is_none());
+        assert!(!after.profiles[&id].refreshing);
+        assert!(after.profiles[&other.id] == before.profiles[&other.id]);
+        let mut restored = restored_client(c.store.clone());
+        let accounts = accounts_at(&mut restored, 201).unwrap();
+        assert!(
+            !accounts
+                .iter()
+                .find(|a| a.id == id)
+                .unwrap()
+                .identity_verified
+        );
+        assert!(
+            accounts
+                .iter()
+                .find(|a| a.id == other.id)
+                .unwrap()
+                .identity_verified
+        );
+    }
+}
+
+#[test]
+fn generation_changes_after_final_writes_cannot_accept_or_restore_stale_credentials() {
+    for refresh in [false, true] {
+        let mut c = client();
+        let a = begin(&mut c, None);
+        response(&c, &a, "subject-a", true);
+        let mut attempt = Some(a);
+        let id = if refresh {
+            let id = finish(&mut c, attempt.take().unwrap()).id;
+            rotation_response(&c);
+            id
+        } else {
+            profile_id(&id_token::VerifiedIdentity {
+                issuer: ISSUER.into(),
+                subject: "subject-a".into(),
+                client_id: "oaiapp_live_test".into(),
+            })
+        };
+        let generation = c.store.vault.lock().unwrap().as_ref().unwrap().generation
+            + if refresh { 2 } else { 1 };
+        *c.store.after_write.lock().unwrap() = Some((
+            generation,
+            Box::new(|v| {
+                v.bump().unwrap();
+            }),
+        ));
+        let result = if refresh {
+            refresh_at(&mut c, &id, 200, &AtomicBool::new(false))
+        } else {
+            let a = attempt.take().unwrap();
+            let cb = callback(&a);
+            c.complete(a, cb, &AtomicBool::new(false))
+        };
+        assert!(matches!(result, Err(Error::Conflict)));
+        assert!(
+            c.store.vault.lock().unwrap().as_ref().unwrap().profiles[&id]
+                .tokens
+                .is_none()
+        );
+        let mut restored = restored_client(c.store.clone());
+        assert!(restored
+            .accounts()
+            .unwrap()
+            .iter()
+            .all(|a| !a.identity_verified));
+    }
+}
+
+#[test]
+fn newer_session_after_write_is_never_deleted_by_stale_completion_cleanup() {
+    for refresh in [false, true] {
+        let mut c = client();
+        let a = begin(&mut c, None);
+        response(&c, &a, "subject-a", true);
+        let account = finish(&mut c, a);
+        let mut attempt = None;
+        let expected_generation = if refresh {
+            rotation_response(&c);
+            c.store.vault.lock().unwrap().as_ref().unwrap().generation + 2
+        } else {
+            let a = begin(&mut c, Some(&account.id));
+            response(&c, &a, "subject-a", true);
+            let generation = a.generation + 1;
+            attempt = Some(a);
+            generation
+        };
+        let id = account.id.clone();
+        *c.store.after_write.lock().unwrap() = Some((
+            expected_generation,
+            Box::new(move |v| {
+                v.profiles
+                    .get_mut(&id)
+                    .unwrap()
+                    .tokens
+                    .as_mut()
+                    .unwrap()
+                    .access = Some(Zeroizing::new("synthetic-newer-session".into()));
+                v.bump().unwrap();
+            }),
+        ));
+        let result = if refresh {
+            refresh_at(&mut c, &account.id, 200, &AtomicBool::new(false))
+        } else {
+            let a = attempt.take().unwrap();
+            let cb = callback(&a);
+            c.complete(a, cb, &AtomicBool::new(false))
+        };
+        assert!(matches!(result, Err(Error::Conflict)));
+        assert!(c.accounts().is_err());
+        let stored = c.store.vault.lock().unwrap().clone().unwrap();
+        assert_eq!(stored.generation, expected_generation + 1);
+        assert_eq!(
+            stored.profiles[&account.id]
+                .tokens
+                .as_ref()
+                .unwrap()
+                .access
+                .as_ref()
+                .unwrap()
+                .as_str(),
+            "synthetic-newer-session"
+        );
+    }
+}
+
+#[test]
+fn cancellation_after_refresh_intent_cleans_up_without_contacting_provider() {
+    let mut c = client();
+    let a = begin(&mut c, None);
+    response(&c, &a, "subject-a", true);
+    let account = finish(&mut c, a);
+    let count = c.http.posts.lock().unwrap().len();
+    let generation = c.store.vault.lock().unwrap().as_ref().unwrap().generation + 1;
+    let stop = Arc::new(AtomicBool::new(false));
+    let signal = stop.clone();
+    *c.store.after_write.lock().unwrap() = Some((
+        generation,
+        Box::new(move |_| signal.store(true, Ordering::Release)),
+    ));
+    assert!(matches!(
+        refresh_at(&mut c, &account.id, 200, &stop),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(c.http.posts.lock().unwrap().len(), count);
+    assert!(
+        c.store.vault.lock().unwrap().as_ref().unwrap().profiles[&account.id]
+            .tokens
+            .is_none()
+    );
+}
+
+#[test]
+fn invalidation_during_network_work_cannot_be_overwritten_by_refresh_or_authentication() {
+    for refresh in [false, true] {
+        let mut c = client();
+        let a = begin(&mut c, None);
+        response(&c, &a, "subject-a", true);
+        let account = finish(&mut c, a);
+        let mut attempt = None;
+        if refresh {
+            rotation_response(&c);
+        } else {
+            let a = begin(&mut c, Some(&account.id));
+            response(&c, &a, "subject-a", true);
+            attempt = Some(a);
+        }
+        let shared = c.store.vault.clone();
+        let id = account.id.clone();
+        *c.http.after_request.lock().unwrap() = Some((
+            JWKS.into(),
+            Box::new(move || {
+                let mut vault = shared.lock().unwrap();
+                let v = vault.as_mut().unwrap();
+                let p = v.profiles.get_mut(&id).unwrap();
+                p.tokens = None;
+                p.refreshing = false;
+                v.bump().unwrap();
+            }),
+        ));
+        let result = if refresh {
+            refresh_at(&mut c, &account.id, 200, &AtomicBool::new(false))
+        } else {
+            let a = attempt.take().unwrap();
+            let cb = callback(&a);
+            c.complete(a, cb, &AtomicBool::new(false))
+        };
+        assert!(matches!(result, Err(Error::Conflict)));
+        let v = c.store.vault.lock().unwrap().clone().unwrap();
+        assert!(v.profiles[&account.id].tokens.is_none());
+        assert!(!v.profiles[&account.id].refreshing);
+    }
+}
+
+#[test]
+fn failed_cancel_cleanup_quarantines_the_client_without_claiming_durable_revocation() {
+    let mut c = client();
+    let a = begin(&mut c, None);
+    response(&c, &a, "subject-a", true);
+    let generation = a.generation + 1;
+    let stop = Arc::new(AtomicBool::new(false));
+    let signal = stop.clone();
+    let fail = c.store.fail.clone();
+    *c.store.after_write.lock().unwrap() = Some((
+        generation,
+        Box::new(move |_| {
+            signal.store(true, Ordering::Release);
+            fail.store(true, Ordering::Release);
+        }),
+    ));
+    let cb = callback(&a);
+    assert!(matches!(c.complete(a, cb, &stop), Err(Error::Storage)));
+    assert!(c.accounts().is_err());
+    // Storage failure prevents a durable cleanup claim; production recovery remains gated.
+    assert!(c.quarantined);
+}
+
+#[test]
+fn cleanup_preserves_other_accounts_newer_generation_and_rejects_rollback() {
+    for rollback in [false, true] {
+        let mut c = client();
+        let a = begin(&mut c, None);
+        response(&c, &a, "other-account", true);
+        let other = finish(&mut c, a);
+        let mut a = begin(&mut c, None);
+        a.pending.expected_client = Some("oaiapp_second".into());
+        response(&c, &a, "selected-account", true);
+        let selected = profile_id(&id_token::VerifiedIdentity {
+            issuer: ISSUER.into(),
+            subject: "selected-account".into(),
+            client_id: "oaiapp_second".into(),
+        });
+        let generation = a.generation + 1;
+        let other_id = other.id.clone();
+        *c.store.after_write.lock().unwrap() = Some((
+            generation,
+            Box::new(move |v| {
+                if rollback {
+                    v.generation -= 1;
+                } else {
+                    v.profiles
+                        .get_mut(&other_id)
+                        .unwrap()
+                        .tokens
+                        .as_mut()
+                        .unwrap()
+                        .access = Some(Zeroizing::new("synthetic-other-newer".into()));
+                    v.bump().unwrap();
+                }
+            }),
+        ));
+        let cb = callback(&a);
+        assert!(matches!(
+            c.complete(a, cb, &AtomicBool::new(false)),
+            Err(Error::Conflict)
+        ));
+        let stored = c.store.vault.lock().unwrap().clone().unwrap();
+        if rollback {
+            assert_eq!(stored.generation, generation - 1);
+            assert!(c.accounts().is_err());
+        } else {
+            assert_eq!(stored.generation, generation + 2);
+            assert!(stored.profiles[&selected].tokens.is_none());
+            assert_eq!(
+                stored.profiles[&other.id]
+                    .tokens
+                    .as_ref()
+                    .unwrap()
+                    .access
+                    .as_ref()
+                    .unwrap()
+                    .as_str(),
+                "synthetic-other-newer"
+            );
         }
     }
 }

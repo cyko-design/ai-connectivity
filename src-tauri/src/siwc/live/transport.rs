@@ -1,5 +1,12 @@
 use super::*;
 use std::io::Read;
+/// The credential owner has outbound-only network policy. SIWC requires an IPv4
+/// loopback listener, which must not be created inside that broker. Until an
+/// independently reviewed receiving-process boundary exists, reject before bind,
+/// browser launch, HTTP or storage. No environment/IPC override or redirect fallback.
+pub(super) fn broker_callback_listener() -> Result<loopback::Bound> {
+    Err(Error::SecurityGate)
+}
 /// Fixed-origin native HTTPS. Constructed lazily; constructing the client performs no request.
 pub(super) struct Https;
 impl Https {
